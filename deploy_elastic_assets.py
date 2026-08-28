@@ -116,12 +116,17 @@ IDX_IIS = "logs-iis.access-*"
 IDX_WIN_SECURITY = "logs-system.security-*"
 IDX_WIN_SYSTEM = "logs-system.system-*"
 IDX_WIN_APP = "logs-system.application-*"
+IDX_CROWDSTRIKE = "logs-crowdstrike.falcon-*"
+IDX_S1_THREAT = "logs-sentinel_one.threat-*"
+IDX_S1_ALERT = "logs-sentinel_one.alert-*"
 IDX_WEB_ALL = [IDX_NGINX_ACCESS, IDX_IIS]
 IDX_WINDOWS_ALL = [IDX_WIN_SECURITY, IDX_WIN_SYSTEM, IDX_WIN_APP]
+IDX_EDR_ALL = [IDX_CROWDSTRIKE, IDX_S1_THREAT, IDX_S1_ALERT]
 
 # Integration packages that must be installed so their index templates and
 # ingest pipelines are available.
-REQUIRED_PACKAGES = ["system", "iis", "nginx", "checkpoint"]
+REQUIRED_PACKAGES = ["system", "iis", "nginx", "checkpoint",
+                     "crowdstrike", "sentinel_one"]
 
 DATA_VIEWS = [
     ("log-checkpoint", IDX_CHECKPOINT),
@@ -129,13 +134,18 @@ DATA_VIEWS = [
     ("log-iis", IDX_IIS),
     ("log-windows-ad", IDX_WIN_SECURITY),
     ("log-windows-system", "logs-system.*-*"),
-    ("log-seclab-all", "logs-checkpoint.*-*,logs-nginx.*-*,logs-iis.*-*,logs-system.*-*"),
+    ("log-crowdstrike", IDX_CROWDSTRIKE),
+    ("log-sentinelone", "logs-sentinel_one.*-*"),
+    ("log-edr-all", "logs-crowdstrike.*-*,logs-sentinel_one.*-*"),
+    ("log-seclab-all", "logs-checkpoint.*-*,logs-nginx.*-*,logs-iis.*-*,"
+                       "logs-system.*-*,logs-crowdstrike.*-*,logs-sentinel_one.*-*"),
 ]
 
 ML_CHECKPOINT = "seclab_checkpoint_ips_anomaly"
 ML_WINDOWS_AUTH = "seclab_windows_auth_failure_anomaly"
 ML_WEB_ERROR = "seclab_web_http_error_anomaly"
-ALL_ML_JOBS = [ML_CHECKPOINT, ML_WINDOWS_AUTH, ML_WEB_ERROR]
+ML_EDR_DETECTION = "seclab_edr_detection_anomaly"
+ALL_ML_JOBS = [ML_CHECKPOINT, ML_WINDOWS_AUTH, ML_WEB_ERROR, ML_EDR_DETECTION]
 
 # Concrete data stream names for the cleanup step (DELETE _data_stream needs
 # exact names, not patterns).
@@ -147,6 +157,9 @@ ALL_DATASTREAMS = [
     "logs-system.security-" + NAMESPACE,
     "logs-system.system-" + NAMESPACE,
     "logs-system.application-" + NAMESPACE,
+    "logs-crowdstrike.falcon-" + NAMESPACE,
+    "logs-sentinel_one.threat-" + NAMESPACE,
+    "logs-sentinel_one.alert-" + NAMESPACE,
 ]
 
 if not VERIFY_TLS:
@@ -349,10 +362,37 @@ def step_ml_jobs(dry_run: bool) -> None:
         ]}},
     }
 
+    # --- 4. EDR: spikes in endpoint detections ---------------------------
+    # The datafeed keeps only genuine detections: CrowdStrike events the
+    # pipeline classified as alerts, and SentinelOne threats. Routine console
+    # audit and firewall-match traffic would otherwise drown the signal.
+    edr_job = {
+        "description": "Security lab - spike in endpoint detections "
+                       "(CrowdStrike Falcon + SentinelOne)",
+        "analysis_config": {
+            "bucket_span": "15m",
+            "detectors": [{
+                "function": "high_count",
+                "detector_description": "Spike in total endpoint detections",
+            }],
+            "influencers": ["host.name", "user.name", "event.dataset",
+                            "threat.tactic.name"],
+        },
+        "data_description": {"time_field": "@timestamp"},
+        "analysis_limits": {"model_memory_limit": "64mb"},
+    }
+    edr_datafeed = {
+        "indices": IDX_EDR_ALL,
+        "query": {"bool": {"filter": [
+            {"term": {"event.kind": "alert"}},
+        ]}},
+    }
+
     jobs = [
         (ML_CHECKPOINT, cp_job, cp_datafeed),
         (ML_WINDOWS_AUTH, win_job, win_datafeed),
         (ML_WEB_ERROR, web_job, web_datafeed),
+        (ML_EDR_DETECTION, edr_job, edr_datafeed),
     ]
     for job_id, job_cfg, df_cfg in jobs:
         call("PUT", ES_URL + "/_ml/anomaly_detectors/" + job_id, es_headers(),
@@ -863,6 +903,213 @@ def build_rules() -> list[Rule]:
         ML_WINDOWS_AUTH, 55, "medium",
         mitre("TA0006", "Credential Access", "T1110", "Brute Force"),
         ["windows", "ad", "ml"]))
+
+    # ======================================================================
+    # ENDPOINT -- CROWDSTRIKE FALCON
+    # ======================================================================
+    # A note on severity, because it is the mirror image of Check Point. The
+    # official CrowdStrike pipeline reads the WORD `SeverityName` and maps it to
+    # event.severity: Informational/Low -> 21, Medium -> 47, High -> 73,
+    # Critical -> 99. The numeric `Severity` that Falcon also sends
+    # (Informational 10 ... Critical 90) is kept as crowdstrike.event.Severity
+    # and is NOT what event.severity is built from. Rules therefore key off
+    # event.severity with the 21/47/73/99 scale.
+
+    rules.append(query_rule(
+        "seclab-cs-high-severity-detection",
+        "Security Lab - CrowdStrike: high or critical endpoint detection",
+        "Falcon raised a detection with SeverityName High or Critical, which the "
+        "official pipeline maps to event.severity 73 and 99 respectively.",
+        'event.dataset:"crowdstrike.falcon" and event.kind:"alert" and '
+        'event.severity >= 73',
+        IDX_CROWDSTRIKE, 73, "high",
+        mitre("TA0002", "Execution", "T1059",
+              "Command and Scripting Interpreter"),
+        ["crowdstrike", "edr"]))
+
+    rules.append(query_rule(
+        "seclab-cs-detection-not-blocked",
+        "Security Lab - CrowdStrike: severe detection that was NOT blocked",
+        "A High or Critical detection where PatternDispositionFlags.ProcessBlocked "
+        "is false -- Falcon saw the activity but the prevention policy let it run. "
+        "Highest triage priority of the endpoint rules.",
+        'event.dataset:"crowdstrike.falcon" and event.severity >= 73 and '
+        'crowdstrike.event.PatternDispositionFlags.ProcessBlocked:false',
+        IDX_CROWDSTRIKE, 88, "critical",
+        mitre("TA0005", "Defense Evasion", "T1562", "Impair Defenses"),
+        ["crowdstrike", "edr"]))
+
+    rules.append(query_rule(
+        "seclab-cs-webshell-child-process",
+        "Security Lab - CrowdStrike: process spawned by the IIS worker",
+        "A Falcon detection whose parent image is w3wp.exe. The IIS worker "
+        "process has no legitimate reason to spawn interpreters or admin "
+        "tooling; the same activity appears as Windows event 4688.",
+        'event.dataset:"crowdstrike.falcon" and '
+        'crowdstrike.event.ParentImageFileName:"w3wp.exe"',
+        IDX_CROWDSTRIKE, 90, "critical",
+        mitre("TA0003", "Persistence", "T1505", "Server Software Component",
+              "T1505.003", "Web Shell"),
+        ["crowdstrike", "edr"]))
+
+    rules.append(query_rule(
+        "seclab-cs-keep-access-objective",
+        "Security Lab - CrowdStrike: adversary maintaining access",
+        "Falcon classified the detection objective as KeepAccess -- the "
+        "adversary is establishing or holding a foothold rather than probing.",
+        'event.dataset:"crowdstrike.falcon" and '
+        'crowdstrike.event.Objective:"KeepAccess"',
+        IDX_CROWDSTRIKE, 80, "high",
+        mitre("TA0003", "Persistence", "T1543",
+              "Create or Modify System Process"),
+        ["crowdstrike", "edr"]))
+
+    rules.append(query_rule(
+        "seclab-cs-defense-evasion",
+        "Security Lab - CrowdStrike: defense evasion activity",
+        "Falcon attributed the detection to the Defense Evasion tactic, for "
+        "example clearing event logs or masquerading a binary as a system "
+        "process.",
+        'event.dataset:"crowdstrike.falcon" and '
+        'threat.tactic.name:"Defense Evasion"',
+        IDX_CROWDSTRIKE, 80, "high",
+        mitre("TA0005", "Defense Evasion", "T1070", "Indicator Removal"),
+        ["crowdstrike", "edr"]))
+
+    rules.append(query_rule(
+        "seclab-cs-detection-edited-externally",
+        "Security Lab - CrowdStrike: detection edited from an external address",
+        "A detection_update console operation arriving from outside the internal "
+        "network. Either stolen console access or an operator working from an "
+        "unexpected location; both are worth confirming.",
+        'event.dataset:"crowdstrike.falcon" and '
+        'crowdstrike.event.OperationName:"detection_update" and '
+        'not source.ip:(10.0.0.0/8 or 172.16.0.0/12 or 192.168.0.0/16)',
+        IDX_CROWDSTRIKE, 73, "high",
+        mitre("TA0005", "Defense Evasion", "T1562", "Impair Defenses"),
+        ["crowdstrike", "edr", "audit"]))
+
+    rules.append(query_rule(
+        "seclab-cs-incident-lateral-movement",
+        "Security Lab - CrowdStrike: CrowdScore incident with lateral movement",
+        "Falcon opened a CrowdScore incident whose LateralMovement counter is "
+        "non-zero, meaning it correlated activity across more than one host. "
+        "Note: the official pipeline strips any crowdstrike.event field whose "
+        "value is 0 (along with null, '', '-', 'N/A' and 'NA'), so a rule can "
+        "only ever test for LateralMovement >= 1 -- searching for 0 matches "
+        "nothing because the field is gone.",
+        'event.dataset:"crowdstrike.falcon" and '
+        'crowdstrike.event.LateralMovement >= 1',
+        IDX_CROWDSTRIKE, 90, "critical",
+        mitre("TA0008", "Lateral Movement", "T1021", "Remote Services"),
+        ["crowdstrike", "edr"]))
+
+    rules.append(threshold_rule(
+        "seclab-cs-console-auth-failures",
+        "Security Lab - CrowdStrike: repeated console login failures",
+        "Several failed Falcon console authentications from one address. "
+        "Grouped by source.ip because a single failure is routine.\n\n"
+        "Written as `not Success:true` rather than `Success:false` on purpose. "
+        "The official pipeline strips crowdstrike.event fields whose value is 0, "
+        "and whether a JSON boolean false is caught by that filter depends on "
+        "Painless equality semantics that the official corpus does not pin down "
+        "(its fixtures only ever carry Success:true). Negating the true case is "
+        "correct whether the field ends up false or is dropped altogether, and "
+        "scoping to OperationName:userAuthenticate keeps it from matching "
+        "events that simply have no Success field.",
+        'event.dataset:"crowdstrike.falcon" and '
+        'crowdstrike.event.OperationName:"userAuthenticate" and '
+        'not crowdstrike.event.Success:true',
+        IDX_CROWDSTRIKE, 60, "medium",
+        mitre("TA0006", "Credential Access", "T1110", "Brute Force"),
+        ["crowdstrike", "edr", "audit"], group_by=["source.ip"], value=4))
+
+    # ======================================================================
+    # ENDPOINT -- SENTINELONE
+    # ======================================================================
+    # Field names below are the ones the official SentinelOne pipeline produces.
+    # Two of them are easy to get wrong from the raw JSON:
+    #   threatInfo.classification    -> sentinel_one.threat_classification.name
+    #                                   (NOT under sentinel_one.threat.*)
+    #   threatInfo.mitigationStatus  -> sentinel_one.threat.mitigation.status
+    # ruleInfo.severity is a WORD and drives event.severity on the same
+    # 21/47/73/99 scale as CrowdStrike.
+
+    rules.append(query_rule(
+        "seclab-s1-unmitigated-threat",
+        "Security Lab - SentinelOne: malicious threat left unmitigated",
+        "SentinelOne classified the file as malicious but did not mitigate it, "
+        "so the payload is still present on the endpoint.",
+        'event.dataset:"sentinel_one.threat" and '
+        'sentinel_one.threat.mitigation.status:"not_mitigated" and '
+        'sentinel_one.threat.confidence_level:"malicious"',
+        IDX_S1_THREAT, 90, "critical",
+        mitre("TA0002", "Execution", "T1204", "User Execution"),
+        ["sentinelone", "edr"]))
+
+    rules.append(query_rule(
+        "seclab-s1-malware-classification",
+        "Security Lab - SentinelOne: malware, trojan or exploit detected",
+        "The SentinelOne cloud classified the file as Malware, Trojan or "
+        "Exploit, as opposed to the PUA/adware that makes up routine noise.",
+        'event.dataset:"sentinel_one.threat" and '
+        'sentinel_one.threat_classification.name:("Malware" or "Trojan" or "Exploit")',
+        IDX_S1_THREAT, 73, "high",
+        mitre("TA0002", "Execution", "T1204", "User Execution"),
+        ["sentinelone", "edr"]))
+
+    rules.append(query_rule(
+        "seclab-s1-high-severity-alert",
+        "Security Lab - SentinelOne: high severity STAR rule alert",
+        "A SentinelOne STAR custom rule fired at High or Critical severity. "
+        "ruleInfo.severity is a word, which the official pipeline maps to "
+        "event.severity 73 and 99.",
+        'event.dataset:"sentinel_one.alert" and event.severity >= 73',
+        IDX_S1_ALERT, 80, "high",
+        mitre("TA0005", "Defense Evasion", "T1027",
+              "Obfuscated Files or Information"),
+        ["sentinelone", "edr"]))
+
+    rules.append(query_rule(
+        "seclab-s1-confirmed-unresolved",
+        "Security Lab - SentinelOne: confirmed true positive still unresolved",
+        "An analyst marked the threat a true positive but the incident is still "
+        "unresolved. Useful as a backlog check as much as a detection.",
+        'event.dataset:"sentinel_one.threat" and '
+        'sentinel_one.threat.analysis.verdict:"true_positive" and '
+        'sentinel_one.threat.incident.status:"unresolved"',
+        IDX_S1_THREAT, 60, "medium",
+        mitre("TA0002", "Execution", "T1204", "User Execution"),
+        ["sentinelone", "edr"]))
+
+    rules.append(ml_rule(
+        "seclab-edr-anomaly-ml",
+        "Security Lab - Endpoint: detection volume anomaly (ML)",
+        "A spike in endpoint detection volume across CrowdStrike and "
+        "SentinelOne, outside the learned baseline.",
+        ML_EDR_DETECTION, 55, "medium",
+        mitre("TA0002", "Execution", "T1059",
+              "Command and Scripting Interpreter"),
+        ["edr", "ml"]))
+
+    # Both agents flagging the same host inside an hour is a far stronger
+    # signal than either alone, and it is exactly the kind of corroboration a
+    # single-product rule cannot express.
+    rules.append(eql_rule(
+        "seclab-edr-chain-both-agents-same-host",
+        "Security Lab - Endpoint: CrowdStrike and SentinelOne both flag one host",
+        "A severe CrowdStrike detection followed within the hour by an "
+        "unmitigated SentinelOne threat on the same host. Two independent "
+        "endpoint products agreeing makes a false positive unlikely.",
+        'sequence by host.name with maxspan=1h\n'
+        '  [ any where event.dataset == "crowdstrike.falcon" and '
+        'event.severity >= 73 ]\n'
+        '  [ any where event.dataset == "sentinel_one.threat" and '
+        'sentinel_one.threat.mitigation.status == "not_mitigated" ]',
+        [IDX_CROWDSTRIKE, IDX_S1_THREAT], 95, "critical",
+        mitre("TA0002", "Execution", "T1059",
+              "Command and Scripting Interpreter"),
+        ["crowdstrike", "sentinelone", "edr", "correlation"]))
 
     # ======================================================================
     # CROSS-STAGE CORRELATION (EQL sequence)

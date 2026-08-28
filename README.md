@@ -1,8 +1,12 @@
 # Elastic Attack Simulation Log Generator
 
-Synthetic security logs for an Elastic SIEM lab — Check Point, Nginx, IIS and
-Windows / Active Directory — plus the detection rules, ML jobs and Kibana assets
-to detect the attack they describe.
+Synthetic security logs for an Elastic SIEM lab — Check Point, Nginx, IIS,
+Windows / Active Directory, CrowdStrike Falcon and SentinelOne — plus the
+detection rules, ML jobs and Kibana assets to detect the attack they describe.
+
+Seven products, one incident: the perimeter shows the break-in, the web servers
+show what got through, the endpoints show what ran, and Active Directory shows
+where it went.
 
 Every log is emitted in the **product's own native format** and parsed by the
 **official Elastic integration pipeline**. There is no hand-written ingest
@@ -33,11 +37,25 @@ real products actually emit:
 | `http_status` (Check Point) | present | **does not exist** — status codes belong to the web server |
 | `event.action` (Windows) | `"logon-success"`, `"process-creation"` | `logged-in`, `created-process` |
 | `event.dataset` (Windows) | `"ad.security_csv"` | `system.security` |
+| `SeverityName` (CrowdStrike) | a number | a **word**, and the word is what drives `event.severity` |
+| `ruleInfo.severity` (SentinelOne) | a number | a **word** - `low`/`medium`/`high`/`critical` |
 
 The Check Point `severity` case is the instructive one. The official pipeline
 runs `convert checkpoint.severity -> event.severity type: long`. Feed it the
 word `"Critical"` and the conversion fails *silently* — `event.severity` is
 simply never populated, and every rule that filters on severity goes dark.
+
+The endpoint products invert that convention, which is precisely why guessing
+does not scale across vendors. CrowdStrike and SentinelOne both key
+`event.severity` off the **word** (`Low` → 21, `Medium` → 47, `High` → 73,
+`Critical` → 99) and send a number along as a secondary field. Same idea,
+opposite convention, and three different numeric scales between the three
+products.
+
+One more CrowdStrike trap worth knowing: its pipeline strips any
+`crowdstrike.event` field whose value is `0`, along with `null`, `""`, `"-"`,
+`"N/A"` and `"NA"`. A rule searching for `LateralMovement:0` matches nothing,
+because by the time the rule runs the field no longer exists.
 
 ---
 
@@ -50,6 +68,8 @@ simply never populated, and every rule that filters on severity goes dark.
 | IIS | W3C Extended (IIS 7+ default fields) | `logs-iis.access-*` |
 | Windows Security | Winlogbeat-shaped documents | `logs-system.security-*` |
 | Windows System / Application | Winlogbeat-shaped documents | `logs-system.system-*`, `logs-system.application-*` |
+| CrowdStrike Falcon | SIEM Connector JSON envelope | `logs-crowdstrike.falcon-*` |
+| SentinelOne | threat and alert API JSON | `logs-sentinel_one.threat-*`, `logs-sentinel_one.alert-*` |
 
 **Check Point blades:** Firewall (`VPN-1 & FireWall-1`), IPS (`SmartDefense`),
 URL Filtering, Anti-Bot, Identity Awareness, SmartConsole audit.
@@ -57,6 +77,9 @@ URL Filtering, Anti-Bot, Identity Awareness, SmartConsole audit.
 **Windows Event IDs:** 4624, 4625, 4634, 4647, 4672, 4688, 4698, 4720, 4728,
 4740, 4768, 4769, 4771, 4776, 4798, 1102 (Security); 7045, 7036, 7040, 6005
 (System).
+
+**CrowdStrike event types:** EppDetectionSummaryEvent, IncidentSummaryEvent,
+FirewallMatchEvent, UserActivityAuditEvent, AuthActivityAuditEvent.
 
 ---
 
@@ -87,7 +110,23 @@ All sources tell one story, so Attack Discovery has something to correlate:
 7. Evasion         Windows 1102: Security log cleared
 
 8. C2              Check Point Anti-Bot: command-and-control traffic
+                   CrowdStrike FirewallMatchEvent: beacon leaving the network
                    Check Point audit: failed SmartConsole logins from the pivot
+```
+
+The two EDR agents describe the same incident from the endpoint:
+
+```
+CrowdStrike        cmd.exe / nltest.exe spawned under w3wp.exe (High)
+                   credential theft tool executed and NOT blocked (Critical)
+                   service binary masquerading in C:\Windows\Temp (High)
+                   wevtutil clearing the Security log (Defense Evasion)
+                   console brute force, then a detection edited from the pivot
+                   CrowdScore incident with LateralMovement set
+
+SentinelOne        credential dumping tool, malicious and NOT mitigated
+                   STAR rule: encoded PowerShell under the IIS worker (High)
+                   STAR rule: remote service creation on the DC (Critical)
 ```
 
 Stage 2 is worth a note. In Check Point, Prevent versus Detect is a **setting on
@@ -125,6 +164,10 @@ python3 ad_log_generator.py --push \
     --es-host "$ES_URL" --es-api-key "$ES_API_KEY" \
     --namespace seclab --no-verify-tls --days-back 5
 
+python3 edr_log_generator.py --push \
+    --es-host "$ES_URL" --es-api-key "$ES_API_KEY" \
+    --namespace seclab --no-verify-tls --days-back 5
+
 # 3. Create the ML jobs, now that the datafeeds have history to learn from
 python3 deploy_elastic_assets.py --step ml-jobs
 
@@ -141,6 +184,7 @@ Inspect before sending anything:
 ```bash
 python3 checkpoint_log_generator.py --dry-run
 python3 ad_log_generator.py --dry-run
+python3 edr_log_generator.py --dry-run
 python3 deploy_elastic_assets.py --dry-run
 python3 deploy_elastic_assets.py --list-rules
 ```
@@ -175,14 +219,14 @@ python3 checkpoint_log_generator.py \
 
 ## Detection rules
 
-28 rules across four types. `--list-rules` prints the full table.
+42 rules across four types. `--list-rules` prints the full table.
 
 | Type | Count | Used for |
 |---|---|---|
-| `query` | 18 | single-event signatures |
-| `threshold` | 5 | brute force, scanning, error bursts |
-| `machine_learning` | 3 | volume anomalies against the learned baseline |
-| `eql` | 1 | the cross-stage correlation sequence |
+| `query` | 30 | single-event signatures |
+| `threshold` | 6 | brute force, scanning, error bursts |
+| `machine_learning` | 4 | volume anomalies against the learned baseline |
+| `eql` | 2 | cross-stage and cross-product correlation |
 
 The EQL rule is the one that matters most for Attack Discovery — it collapses
 three separate alerts into one incident:
@@ -220,6 +264,7 @@ These survive under `checkpoint.*`: `attack`, `attack_info`, `protection_name`,
 | `seclab_checkpoint_ips_anomaly` | `high_count` | `checkpoint.protection_name` exists |
 | `seclab_windows_auth_failure_anomaly` | `high_count` | codes 4625/4771/4776, outcome failure |
 | `seclab_web_http_error_anomaly` | `high_count` | `http.response.status_code >= 400` |
+| `seclab_edr_detection_anomaly` | `high_count` | `event.kind: alert` across both EDR products |
 
 None of them partitions by user or source IP, which is intentional. The
 usernames a password spray tries (`administrator`, `svc-sql`, `backupadmin`)
@@ -251,6 +296,13 @@ Nothing here was inferred from memory. The sources:
 - **Nginx and IIS formats** — the official grok patterns of the Elastic `nginx`
   and `iis` packages, plus
   [Configure Logging in IIS](https://learn.microsoft.com/en-us/iis/manage/provisioning-and-managing-iis/configure-logging-in-iis)
+- **CrowdStrike and SentinelOne** — the real fixtures and ingest pipelines of
+  the Elastic `crowdstrike` and `sentinel_one` packages. Every enumerated value
+  (tactic, technique, objective, threat classification, mitigation status,
+  severity scale) is one that actually appears in those fixtures. Where no
+  authoritative public list exists — SentinelOne's numeric `activityType`
+  codes — that data stream is simply not generated rather than filled in from
+  memory
 
 Each generator's module docstring cites the specific source for its own fields.
 
@@ -265,8 +317,10 @@ The output was checked against the official patterns rather than eyeballed:
 200/200  Nginx access lines  parsed by the official grok
  48/48   Nginx error lines   parsed by the official grok
 183/183  IIS access lines    parsed by the official grok
- 76/76   Check Point fields  present in the official fields.yml
- 28/28   detection rules     match the generated data (across 5 random seeds)
+ 76/76   Check Point fields   present in the official fields.yml
+327/327  CrowdStrike records  every field path exists in the official corpus
+111/111  SentinelOne records  every field path exists in the official corpus
+ 42/42   detection rules      match the generated data (across 5 random seeds)
 ```
 
 The rule check simulates the pipeline transformations on the generated data and
@@ -305,7 +359,8 @@ of each generator to match your own lab.
 |---|---|
 | `checkpoint_log_generator.py` | Check Point Log Exporter syslog + Nginx access/error |
 | `ad_log_generator.py` | Windows Security / System / Application + IIS access |
-| `deploy_elastic_assets.py` | packages, space, data views, ML jobs, 28 detection rules |
+| `edr_log_generator.py` | CrowdStrike Falcon + SentinelOne threat and alert |
+| `deploy_elastic_assets.py` | packages, space, data views, ML jobs, 42 detection rules |
 | `ad_log_generator_csv.py` | **superseded** — the original CSV approach, kept to document what changed and why |
 
 `ad_log_generator_csv.py` depends on a hand-written `ad-csv-pipeline` that the
